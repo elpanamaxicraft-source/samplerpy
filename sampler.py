@@ -55,7 +55,10 @@ class Voz:
         self.s, self.nota = s, nota
         self.ratio = 2 ** ((nota - s.raiz) / 12)
         self.gan = (vel / 127) ** 1.5
-        self.pos = 0.0
+        self.t = 0.0      # avanza siempre a velocidad 1: fija la duración
+        self.p = 0.0      # lectura del grano que entra
+        self.q = 0.0      # lectura del grano que sale
+        self.k = 0        # muestras ya hechas del grano actual
         self.env = 0.0
         self.soltando = False
         self.pedal = False  # soltada pero aguantada por el pedal
@@ -130,25 +133,67 @@ class Motor:
             self.voces = [v for v in self.voces if not v.muerta]
         salida[:] = np.clip(mezcla * self.master, -1, 1)
 
+    @staticmethod
+    def leer(data, pos, bucle):
+        largo = len(data)
+        i = np.floor(pos).astype(np.int64)
+        frac = (pos - i).astype(np.float32)[:, None]
+        if bucle:
+            return data[i % largo] * (1 - frac) + data[(i + 1) % largo] * frac
+        dentro = ((i >= 0) & (i < largo - 1))[:, None]
+        i = np.clip(i, 0, max(largo - 2, 0))
+        return (data[i] * (1 - frac) + data[np.minimum(i + 1, largo - 1)] * frac) * dentro
+
+    def encajar(self, data, objetivo, cerca, bucle):
+        """Busca junto a 'cerca' el trozo más parecido a cómo seguía el grano anterior (WSOLA)."""
+        largo = len(data)
+        margen, ancho = int(self.sr * 0.012), int(self.sr * 0.012)
+        ref = np.arange(ancho) + int(round(objetivo))
+        zona = np.arange(-margen, margen + ancho) + int(round(cerca))
+        if bucle:
+            ref, zona = ref % largo, zona % largo
+        else:
+            ref, zona = np.clip(ref, 0, largo - 1), np.clip(zona, 0, largo - 1)
+        a = data[ref].sum(axis=1)
+        b = data[zona].sum(axis=1)
+        corr = np.correlate(b, a, "valid")
+        energia = np.convolve(b * b, np.ones(ancho, np.float32), "valid")
+        nota = corr / np.sqrt(energia + 1e-9)
+        mejor = int(np.argmax(nota))
+        if nota[mejor] <= nota[margen] + 1e-4:
+            mejor = margen
+        return cerca + mejor - margen
+
     def render(self, v, mezcla, n):
         s, data = v.s, v.s.data
         largo = len(data)
         paso = v.ratio * self.bend
-        pos = v.pos + paso * np.arange(n)
-        v.pos += paso * n
-        if s.bucle:
-            pos %= largo
-            v.pos %= largo
-        else:
-            pos = pos[pos < largo - 1]
-            if len(pos) < n:
+        salto = int(self.sr * 0.025)  # medio grano
+        m = n
+        if not s.bucle:
+            quedan = int(np.ceil(largo - v.t))
+            if quedan <= n:
+                m = max(quedan, 0)
                 v.muerta = True
-        m = len(pos)
         if not m:
             return
-        i = pos.astype(np.int64)
-        frac = (pos - i).astype(np.float32)[:, None]
-        audio = data[i] * (1 - frac) + data[(i + 1) % largo] * frac
+        audio = np.empty((m, 2), np.float32)
+        hecho = 0
+        while hecho < m:
+            if v.k >= salto:
+                v.q = v.p
+                v.p = self.encajar(data, v.q, v.t, s.bucle)
+                v.k = 0
+            c = min(salto - v.k, m - hecho)
+            avance = paso * np.arange(c)
+            w = (0.5 - 0.5 * np.cos(np.pi * np.arange(v.k, v.k + c) / salto)).astype(np.float32)[:, None]
+            audio[hecho:hecho + c] = (self.leer(data, v.p + avance, s.bucle) * w
+                                      + self.leer(data, v.q + avance, s.bucle) * (1 - w))
+            v.p += paso * c
+            v.q += paso * c
+            v.t += c
+            v.k += c
+            hecho += c
         rampa = np.arange(1, m + 1, dtype=np.float32)
         if v.soltando:
             env = np.maximum(v.env - v.caida * rampa, 0)
