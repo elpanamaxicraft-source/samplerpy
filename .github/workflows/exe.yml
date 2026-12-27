@@ -9,8 +9,8 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install pyinstaller numpy sounddevice av mido python-rtmidi
-      - run: pyinstaller --onefile --windowed --name Sampler --hidden-import mido.backends.rtmidi sampler.py
+      - run: pyinstaller --onedir --windowed --name Sampler --hidden-import mido.backends.rtmidi sampler.py
       - uses: actions/upload-artifact@v4
         with:
           name: Sampler
-          path: dist/Sampler.exe
+          path: dist/Sampler
